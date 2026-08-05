@@ -36,16 +36,25 @@ class Settings:
     capture_hotkey: str = "f9"
     dismiss_hotkey: str = "f10"
 
-    # Screenshot capture: None = full primary monitor, or a dict with
-    # top/left/width/height (mss format) to capture just the journal panel.
+    # Screenshot capture, in priority order: capture_region (exact pixel
+    # box) > capture_monitor_index (one whole monitor) > None (the full
+    # virtual desktop, every monitor combined).
     capture_region: dict | None = None
+    capture_monitor_index: int | None = None
 
-    # OCR
+    # OCR: "windows" (default, built into Windows 10/11, nothing to install)
+    # or "tesseract" (requires a separate Tesseract install; see README).
     tesseract_cmd: str | None = None
-    ocr_backend: str = "tesseract"
+    ocr_backend: str = "windows"
 
     # Fuzzy matching: minimum difflib ratio (0-1) to accept a quest match.
     match_confidence_threshold: float = 0.6
+
+    # Highlight-row detection: the real [r, g, b] of the game's selected-
+    # quest row tint, measured via Settings > Calibrate Highlight Color.
+    # None until calibrated, in which case highlight.py falls back to a
+    # generic guessed color range.
+    highlight_color: list[int] | None = None
 
     # Dashboard placement/appearance
     dashboard_monitor_index: int = 2

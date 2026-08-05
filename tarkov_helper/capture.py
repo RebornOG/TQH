@@ -17,14 +17,27 @@ def capture_screen(region: dict | None = None) -> Image.Image:
     """Capture the screen (or a region) and return it as a PIL Image.
 
     region: optional dict with keys top/left/width/height (mss format).
-    Falls back to config.settings.capture_region, then the full primary monitor.
+    Falls back, in order, to config.settings.capture_region (an exact
+    pixel box), then config.settings.capture_monitor_index (one whole
+    monitor), then the full virtual desktop (all monitors combined) --
+    NOT just "monitor 1", since the game could be running on any monitor
+    and guessing wrong would silently OCR the wrong screen entirely.
     """
-    region = region if region is not None else config.settings.capture_region
+    if region is None:
+        region = config.settings.capture_region
+    if region is None and config.settings.capture_monitor_index is not None:
+        region = get_monitor_rect(config.settings.capture_monitor_index)
 
     with mss.mss() as sct:
-        monitor = region if region is not None else sct.monitors[1]
+        monitor = region if region is not None else sct.monitors[0]
         raw = sct.grab(monitor)
         return Image.frombytes("RGB", raw.size, raw.rgb)
+
+
+def get_virtual_desktop_rect() -> dict:
+    """Bounding box of all monitors combined (mss index 0)."""
+    with mss.mss() as sct:
+        return sct.monitors[0]
 
 
 def load_image(path: str) -> Image.Image:

@@ -1,4 +1,4 @@
-"""Dashboard window rendering + the in-app Settings dialog.
+"""Dashboard window rendering + the in-app Settings/preview dialogs.
 
 Pure display code -- reads nothing from and sends nothing to the game. The
 dashboard opens once at startup on the configured monitor and stays open,
@@ -11,10 +11,11 @@ pulled from tarkov.dev's own site CSS.
 
 from __future__ import annotations
 
+import json
+import math
 import threading
 import tkinter as tk
 import webbrowser
-from collections import deque
 from dataclasses import dataclass, field
 from tkinter import ttk
 from typing import Callable
@@ -44,6 +45,7 @@ class QuestView:
     wiki_link: str | None = None
     not_recognized_reason: str = "Quest not recognized"
     raw_ocr_text: str = ""
+    debug_capture_path: str | None = None
 
 
 _STATUS_COLOR_KEYS = {
@@ -54,10 +56,61 @@ _STATUS_COLOR_KEYS = {
 }
 
 _MAX_OBJECTIVE_ROWS = 6
+_MAX_WIKI_THUMBS = 4
+_WIKI_THUMB_SIZE = (220, 150)
+_SIDEBAR_WIDTH = 250
 
 
-def _spaced(text: str) -> str:
-    return " ".join(text)
+# Small generated tones rather than winsound.Beep() -- Beep() is a raw
+# system-speaker square wave with no volume control (always harsh, always
+# loud). These are real WAV tones instead: a single pure sine with a gentle
+# pitch glide and a soft exponential decay, quiet by default -- closer to a
+# subtle notification "tick" than an alert beep. Filenames carry a version
+# suffix so a tuning change here doesn't silently keep serving old,
+# already-cached (louder/harsher) audio from an earlier build.
+_SOUND_SPECS = {
+    # (filename, start_freq_hz, end_freq_hz, duration_s, peak_amplitude)
+    "match": ("match_v2.wav", 520.0, 700.0, 0.13, 0.09),
+    "error": ("error_v2.wav", 480.0, 340.0, 0.15, 0.08),
+}
+
+
+def _write_tone(path, start_freq: float, end_freq: float, duration: float,
+                 amplitude: float, sample_rate: int = 22050) -> None:
+    import struct
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = max(int(sample_rate * duration), 1)
+    frames = bytearray()
+    phase = 0.0
+    for i in range(n):
+        frac = i / n
+        freq = start_freq + (end_freq - start_freq) * frac
+        phase += 2 * math.pi * freq / sample_rate
+        attack = min(1.0, i / max(n * 0.2, 1))
+        decay = (1 - frac) ** 1.8  # smooth, non-percussive fade-out
+        sample = amplitude * attack * decay * math.sin(phase)
+        frames += struct.pack("<h", int(max(-1.0, min(1.0, sample)) * 32767))
+    with wave.open(str(path), "w") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(sample_rate)
+        f.writeframes(bytes(frames))
+
+
+def _ensure_sound(kind: str):
+    spec = _SOUND_SPECS.get(kind)
+    if spec is None:
+        return None
+    filename, start_freq, end_freq, duration, amplitude = spec
+    path = config.CACHE_DIR / "sounds" / filename
+    if not path.exists():
+        try:
+            _write_tone(path, start_freq, end_freq, duration, amplitude)
+        except OSError:
+            return None
+    return path
 
 
 def _play_beep(kind: str) -> None:
@@ -68,22 +121,28 @@ def _play_beep(kind: str) -> None:
     except ImportError:
         return
 
-    freq, dur = {"match": (880, 110), "error": (300, 150), "click": (600, 40)}.get(
-        kind, (600, 60)
-    )
-    threading.Thread(target=lambda: winsound.Beep(freq, dur), daemon=True).start()
+    def _play() -> None:
+        path = _ensure_sound(kind)
+        if path is None:
+            return
+        try:
+            winsound.PlaySound(str(path), winsound.SND_FILENAME)
+        except OSError:
+            pass
+
+    threading.Thread(target=_play, daemon=True).start()
 
 
-def _build_app_icon(t: dict[str, str]) -> Image.Image:
+def _build_app_icon(t: dict[str, str], size: int = 64) -> Image.Image:
     """A small reticle/scope glyph, drawn procedurally -- no bundled asset."""
-    size = 64
     img = Image.new("RGB", (size, size), t["card"])
     draw = ImageDraw.Draw(img)
-    cx, cy, r = size // 2, size // 2, size // 2 - 12
-    draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=t["accent"], width=3)
-    draw.line([cx - r - 8, cy, cx + r + 8, cy], fill=t["accent"], width=2)
-    draw.line([cx, cy - r - 8, cx, cy + r + 8], fill=t["accent"], width=2)
-    draw.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=t["accent"])
+    cx, cy, r = size // 2, size // 2, size // 2 - max(size // 6, 4)
+    w = max(size // 22, 1)
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=t["accent"], width=w)
+    draw.line([cx - r - w * 3, cy, cx + r + w * 3, cy], fill=t["accent"], width=w)
+    draw.line([cx, cy - r - w * 3, cx, cy + r + w * 3], fill=t["accent"], width=w)
+    draw.ellipse([cx - w, cy - w, cx + w, cy + w], fill=t["accent"])
     return img
 
 
@@ -100,27 +159,54 @@ def _draw_view_brackets(canvas: tk.Canvas, size: int, color: str) -> None:
         canvas.create_line(x, y, x, y + dy * length, fill=color, width=width)
 
 
+def _fade_in(window: tk.Toplevel, duration_ms: int = 140, steps: int = 10) -> None:
+    """Subtle fade-in for dialogs/popups. No-op if the platform can't do alpha."""
+    try:
+        window.attributes("-alpha", 0.0)
+    except tk.TclError:
+        return
+    step_delay = max(duration_ms // steps, 1)
+
+    def step(i: int = 0) -> None:
+        if not window.winfo_exists():
+            return
+        try:
+            window.attributes("-alpha", min(1.0, (i + 1) / steps))
+        except tk.TclError:
+            return
+        if i + 1 < steps:
+            window.after(step_delay, lambda: step(i + 1))
+
+    step()
+
+
 class QuestDashboard:
     """Owns the single persistent Tk window for the app's lifetime."""
 
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("Tarkov Quest Helper")
-        self.root.minsize(620, 520)
+        self.root.minsize(760, 540)
 
         self.style = ttk.Style(self.root)
         self.style.theme_use("clam")
 
-        self._history: deque[QuestView] = deque(maxlen=config.RECENT_HISTORY_SIZE)
+        self._recent_names: list[str] = self._load_recent()
         self._map_photo: ImageTk.PhotoImage | None = None
         self._icon_photo: ImageTk.PhotoImage | None = None
+        self._sidebar_icon_photo: ImageTk.PhotoImage | None = None
         self._current_view: QuestView | None = None
         self._debug_visible = False
         self._current_status_key = "idle"
+        self._pulse_on = False
+        self._pending_from_recent = False
 
         # Callbacks main.py wires up after construction.
         self.on_search: Callable[[str], None] | None = None
         self.on_hotkeys_changed: Callable[[], None] | None = None
+        self.on_preview_request: Callable[[dict, "ImagePreview"], None] | None = None
+        self.on_status_changed: Callable[[str, str], None] | None = None  # (key, text)
+        self.on_theme_changed: Callable[[str], None] | None = None
 
         self._map_max_size = self._compute_geometry()
         self._build_widgets()
@@ -129,6 +215,39 @@ class QuestDashboard:
         self.show_idle()
 
         self.root.bind("<Configure>", self._on_resize)
+
+    # -- persistence: recent quests ------------------------------------
+
+    def _recent_cache_path(self):
+        return config.CACHE_DIR / "recent_quests.json"
+
+    def _load_recent(self) -> list[str]:
+        path = self._recent_cache_path()
+        if not path.exists():
+            return []
+        try:
+            names = json.loads(path.read_text(encoding="utf-8"))
+            return [n for n in names if isinstance(n, str)][: config.RECENT_HISTORY_SIZE]
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    def _save_recent(self) -> None:
+        config.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            self._recent_cache_path().write_text(json.dumps(self._recent_names), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _remember_recent(self, name: str) -> None:
+        self._recent_names = [name] + [n for n in self._recent_names if n != name]
+        self._recent_names = self._recent_names[: config.RECENT_HISTORY_SIZE]
+        self._refresh_recent_listbox()
+        self._save_recent()
+
+    def _refresh_recent_listbox(self) -> None:
+        self._recent_listbox.delete(0, "end")
+        for name in self._recent_names:
+            self._recent_listbox.insert("end", name)
 
     # -- placement -----------------------------------------------------
 
@@ -146,7 +265,8 @@ class QuestDashboard:
         y = rect["top"] + (rect["height"] - height) // 2
         self.root.geometry(f"{width}x{height}+{x}+{y}")
 
-        return width - 100, int(height * 0.30)
+        content_width = width - _SIDEBAR_WIDTH - 100
+        return content_width, int(height * 0.32)
 
     def reposition(self) -> None:
         self._map_max_size = self._compute_geometry()
@@ -154,8 +274,8 @@ class QuestDashboard:
     def apply_topmost(self) -> None:
         self.root.attributes("-topmost", config.settings.always_on_top)
         if hasattr(self, "_pin_btn"):
-            self._pin_btn.configure(text="■ PINNED" if config.settings.always_on_top
-                                     else "□ UNPINNED")
+            self._pin_btn.configure(text="■  PINNED" if config.settings.always_on_top
+                                     else "□  UNPINNED")
 
     # -- widget construction (built once, updated in place) ----------------
 
@@ -171,76 +291,119 @@ class QuestDashboard:
         return row, content
 
     def _build_widgets(self) -> None:
-        # --- header bar ---
-        self._header = tk.Frame(self.root)
-        self._header.pack(fill="x")
-        header_inner = tk.Frame(self._header)
-        header_inner.pack(fill="x", padx=20, pady=14)
+        main_row = tk.Frame(self.root)
+        main_row.pack(fill="both", expand=True)
 
-        self._title_strip = tk.Frame(header_inner, width=4, height=18)
-        self._title_strip.pack(side="left", fill="y")
-        tk.Label(
-            header_inner, text="TARKOV QUEST HELPER",
-            font=("Segoe UI Semibold", 12, "bold"), bd=0,
-        ).pack(side="left", padx=(10, 0))
-        self._app_title_label = header_inner.winfo_children()[-1]
+        self._sidebar = self._build_sidebar(main_row)
+        self._sidebar.pack(side="left", fill="y")
 
-        self._settings_btn = tk.Button(
-            header_inner, text="⚙ SETTINGS", relief="flat", bd=0, cursor="hand2",
-            command=self.open_settings, font=("Segoe UI", 9, "bold"), padx=12, pady=4,
-        )
-        self._settings_btn.pack(side="right")
+        self._divider = tk.Frame(main_row, width=2)
+        self._divider.pack(side="left", fill="y")
 
-        self._pin_btn = tk.Button(
-            header_inner, text="PIN", relief="flat", bd=0, cursor="hand2",
-            command=self._toggle_pin, font=("Segoe UI", 9, "bold"), padx=12, pady=4,
-        )
-        self._pin_btn.pack(side="right", padx=(0, 8))
+        content = tk.Frame(main_row)
+        content.pack(side="left", fill="both", expand=True)
+        self._content = content
 
-        self._status_dot = tk.Canvas(header_inner, width=10, height=10, highlightthickness=0)
-        self._status_dot.pack(side="right", padx=(0, 10))
+        self._status_bar = tk.Frame(content)
+        self._status_bar.pack(fill="x")
+        status_inner = tk.Frame(self._status_bar)
+        status_inner.pack(fill="x", padx=24, pady=16)
+
+        self._status_dot = tk.Canvas(status_inner, width=10, height=10, highlightthickness=0)
+        self._status_dot.pack(side="left")
         self._status_dot_id = self._status_dot.create_oval(1, 1, 9, 9, outline="")
 
-        self._status_label = tk.Label(header_inner, text="", font=("Segoe UI", 10, "bold"))
-        self._status_label.pack(side="right", padx=(0, 10))
+        self._status_label = tk.Label(status_inner, text="", font=("Segoe UI", 10, "bold"))
+        self._status_label.pack(side="left", padx=(10, 0))
 
-        self._header_border = tk.Frame(self.root, height=2)
-        self._header_border.pack(fill="x")
-
-        # --- search / recent row ---
-        search_row = tk.Frame(self.root)
-        search_row.pack(fill="x", padx=24, pady=(18, 0))
-
-        self._search_var = tk.StringVar()
-        self._search_entry = tk.Entry(
-            search_row, textvariable=self._search_var, relief="flat", bd=0,
-            font=("Segoe UI", 11), highlightthickness=1,
+        self._debug_capture_path: str | None = None
+        self._debug_capture_btn = tk.Button(
+            status_inner, text="DEBUG CAPTURE", relief="flat", bd=0, cursor="hand2",
+            command=self._open_debug_capture, font=("Segoe UI", 9, "bold"), padx=10, pady=3,
+            state="disabled",
         )
-        self._search_entry.pack(side="left", fill="x", expand=True, ipady=6, ipadx=8)
-        self._search_entry.bind("<Return>", lambda _e: self._submit_search())
+        self._debug_capture_btn.pack(side="right")
 
-        self._search_btn = tk.Button(
-            search_row, text="SEARCH", relief="flat", bd=0, cursor="hand2",
-            command=self._submit_search, font=("Segoe UI", 9, "bold"), padx=14,
-        )
-        self._search_btn.pack(side="left", padx=(8, 0), fill="y")
-
-        self._recent_var = tk.StringVar()
-        self._recent_combo = ttk.Combobox(
-            search_row, textvariable=self._recent_var, state="readonly", width=22,
-        )
-        self._recent_combo.set("RECENT QUESTS")
-        self._recent_combo.pack(side="left", padx=(8, 0))
-        self._recent_combo.bind("<<ComboboxSelected>>", self._on_recent_selected)
-
-        # --- body: swappable frames ---
-        self._body = tk.Frame(self.root)
-        self._body.pack(fill="both", expand=True, padx=24, pady=(20, 20))
+        self._body = tk.Frame(content)
+        self._body.pack(fill="both", expand=True, padx=24, pady=(6, 20))
 
         self._idle_frame = self._build_idle_frame(self._body)
         self._capturing_frame = self._build_capturing_frame(self._body)
         self._not_recognized_frame = self._build_not_recognized_frame(self._body)
         self._quest_frame = self._build_quest_frame(self._body)
+
+    def _build_sidebar(self, parent: tk.Frame) -> tk.Frame:
+        sidebar = tk.Frame(parent, width=_SIDEBAR_WIDTH)
+        sidebar.pack_propagate(False)
+
+        top = tk.Frame(sidebar)
+        top.pack(fill="x", padx=18, pady=(20, 4))
+        self._sidebar_icon_label = tk.Label(top, borderwidth=0)
+        self._sidebar_icon_label.pack(side="left")
+        tk.Label(top, text="TARKOV\nQUEST HELPER", font=("Segoe UI Semibold", 11, "bold"),
+                 justify="left", anchor="w").pack(side="left", padx=(10, 0))
+
+        self._sidebar_divider1 = tk.Frame(sidebar, height=2)
+        self._sidebar_divider1.pack(fill="x", padx=18, pady=(14, 16))
+
+        search_wrap = tk.Frame(sidebar)
+        search_wrap.pack(fill="x", padx=18)
+        self._search_var = tk.StringVar()
+        self._search_entry = tk.Entry(
+            search_wrap, textvariable=self._search_var, relief="flat", bd=0,
+            font=("Segoe UI", 10), highlightthickness=1,
+        )
+        self._search_entry.pack(fill="x", ipady=7, ipadx=6)
+        self._search_entry.bind("<Return>", lambda _e: self._submit_search())
+
+        self._search_btn = tk.Button(
+            search_wrap, text="SEARCH QUEST", relief="flat", bd=0, cursor="hand2",
+            command=self._submit_search, font=("Segoe UI", 9, "bold"), pady=7,
+        )
+        self._search_btn.pack(fill="x", pady=(8, 0))
+
+        recent_label_row = tk.Frame(sidebar)
+        recent_label_row.pack(fill="x", padx=18, pady=(20, 6))
+        tk.Label(recent_label_row, text="RECENT QUESTS", font=("Segoe UI", 9, "bold")).pack(
+            side="left"
+        )
+        self._recent_label = recent_label_row.winfo_children()[0]
+
+        recent_wrap = tk.Frame(sidebar)
+        recent_wrap.pack(fill="both", expand=True, padx=18)
+        self._recent_listbox = tk.Listbox(
+            recent_wrap, relief="flat", bd=0, highlightthickness=0,
+            font=("Segoe UI", 10), activestyle="none", selectmode="browse",
+        )
+        self._recent_listbox.pack(fill="both", expand=True)
+        self._recent_listbox.bind("<<ListboxSelect>>", self._on_recent_listbox_select)
+        self._refresh_recent_listbox()
+
+        bottom = tk.Frame(sidebar)
+        bottom.pack(fill="x", padx=18, pady=18, side="bottom")
+        self._sidebar_divider2 = tk.Frame(sidebar)
+        self._sidebar_divider2.pack(fill="x", padx=18, pady=(0, 0), side="bottom")
+
+        self._pin_btn = self._sidebar_button(bottom, "PIN", self.toggle_pin)
+        self._pin_btn.pack(fill="x", pady=(0, 6))
+        self._theme_btn = self._sidebar_button(bottom, "TOGGLE THEME", self.toggle_theme)
+        self._theme_btn.pack(fill="x", pady=(0, 6))
+        self._settings_btn = self._sidebar_button(bottom, "⚙ SETTINGS", self.open_settings)
+        self._settings_btn.pack(fill="x")
+
+        return sidebar
+
+    def _sidebar_button(self, parent: tk.Frame, text: str, command) -> tk.Button:
+        btn = tk.Button(
+            parent, text=text, relief="flat", bd=0, cursor="hand2", command=command,
+            font=("Segoe UI", 9, "bold"), pady=8,
+        )
+        self._bind_hover(btn, "button_bg", "button_hover")
+        return btn
+
+    def _bind_hover(self, widget: tk.Widget, normal_key: str, hover_key: str) -> None:
+        widget.bind("<Enter>", lambda _e: widget.configure(bg=self._theme[hover_key]))
+        widget.bind("<Leave>", lambda _e: widget.configure(bg=self._theme[normal_key]))
 
     def _build_idle_frame(self, parent: tk.Frame) -> tk.Frame:
         f = tk.Frame(parent)
@@ -374,12 +537,12 @@ class QuestDashboard:
         self._map_label.pack(pady=(8, 0), anchor="w")
 
         self._wiki_images_heading = tk.Label(
-            map_content, text="WIKI GUIDE IMAGES", font=("Segoe UI", 9, "bold"),
+            map_content, text="WIKI GUIDE IMAGES (CLICK TO PREVIEW)", font=("Segoe UI", 9, "bold"),
         )
         self._wiki_thumb_frame = tk.Frame(map_content)
         self._wiki_thumbs: list[tk.Label] = []
         self._wiki_thumb_photos: list[ImageTk.PhotoImage] = []
-        for _ in range(4):
+        for _ in range(_MAX_WIKI_THUMBS):
             lbl = tk.Label(self._wiki_thumb_frame, borderwidth=0, cursor="hand2")
             self._wiki_thumbs.append(lbl)
         self._map_content = map_content
@@ -396,14 +559,15 @@ class QuestDashboard:
         return f
 
     def _make_badge(self, parent: tk.Frame) -> tk.Label:
-        lbl = tk.Label(parent, text="", font=("Segoe UI", 9, "bold"), padx=8, pady=3)
-        return lbl
+        return tk.Label(parent, text="", font=("Segoe UI", 9, "bold"), padx=8, pady=3)
 
     def _action_button(self, parent: tk.Frame, text: str, command) -> tk.Button:
-        return tk.Button(
+        btn = tk.Button(
             parent, text=text, relief="flat", bd=0, cursor="hand2", command=command,
             font=("Segoe UI", 9, "bold"), padx=14, pady=7,
         )
+        self._bind_hover(btn, "button_bg", "button_hover")
+        return btn
 
     def _on_mousewheel(self, event: tk.Event) -> None:
         if self._quest_frame.winfo_ismapped():
@@ -418,6 +582,8 @@ class QuestDashboard:
 
         self._icon_photo = ImageTk.PhotoImage(_build_app_icon(t))
         self.root.iconphoto(True, self._icon_photo)
+        self._sidebar_icon_photo = ImageTk.PhotoImage(_build_app_icon(t, size=36))
+        self._sidebar_icon_label.configure(image=self._sidebar_icon_photo)
 
         s = self.style
         s.configure("TFrame", background=t["bg"])
@@ -425,14 +591,10 @@ class QuestDashboard:
                     bordercolor=t["border"], arrowcolor=t["muted"])
         s.configure("TCombobox", fieldbackground=t["entry_bg"], foreground=t["fg"],
                     background=t["entry_bg"], arrowcolor=t["accent"], bordercolor=t["border"])
-        # 'clam' ignores plain fieldbackground/foreground for readonly comboboxes
-        # (our recent-quests + settings dropdowns are all readonly) unless the
-        # state is mapped explicitly.
         s.map("TCombobox",
               fieldbackground=[("readonly", t["entry_bg"])],
               foreground=[("readonly", t["fg"])],
               background=[("readonly", t["entry_bg"])])
-        # the dropdown popup list is a plain tk Listbox, styled via option db.
         self.root.option_add("*TCombobox*Listbox.background", t["entry_bg"])
         self.root.option_add("*TCombobox*Listbox.foreground", t["fg"])
         self.root.option_add("*TCombobox*Listbox.selectBackground", t["accent"])
@@ -447,28 +609,51 @@ class QuestDashboard:
         def bg(widget, key="bg"):
             widget.configure(bg=t[key])
 
-        # header
+        # sidebar
         bg(self.root)
-        bg(self._header, "card")
-        bg(self._header.winfo_children()[0], "card")
-        self._title_strip.configure(bg=t["accent"])
-        self._app_title_label.configure(bg=t["card"], fg=t["fg_dim"])
-        self._header_border.configure(bg=t["accent"])
-        for btn in (self._settings_btn, self._pin_btn):
-            btn.configure(bg=t["button_bg"], fg=t["fg_dim"], activebackground=t["button_hover"],
-                          activeforeground=t["fg"])
-        self._status_dot.configure(bg=t["card"])
-        self._status_label.configure(bg=t["card"], fg=t["muted"])
+        bg(self._sidebar, "card")
+        for frame in (self._sidebar.winfo_children()[0], self._sidebar.winfo_children()[2],
+                      self._sidebar.winfo_children()[3], self._sidebar.winfo_children()[5]):
+            bg(frame, "card")
+        self._sidebar_icon_label.configure(bg=t["card"])
+        top_title = self._sidebar.winfo_children()[0].winfo_children()[1]
+        top_title.configure(bg=t["card"], fg=t["fg"])
+        self._sidebar_divider1.configure(bg=t["border"])
+        self._divider.configure(bg=t["accent"])
 
-        # search
-        bg(self._search_entry.master)
         self._search_entry.configure(bg=t["entry_bg"], fg=t["fg"], insertbackground=t["fg"],
                                       highlightbackground=t["border"], highlightcolor=t["accent"])
         self._search_btn.configure(bg=t["accent"], fg=t["card"], activebackground=t["accent_hover"],
                                     activeforeground=t["card"])
+        self._bind_hover(self._search_btn, "accent", "accent_hover")
+
+        self._recent_label.configure(bg=t["card"], fg=t["muted"])
+        self._recent_listbox.configure(
+            bg=t["card"], fg=t["fg_dim"], selectbackground=t["accent"],
+            selectforeground=t["card"], highlightthickness=0,
+        )
+
+        bottom = self._sidebar.winfo_children()[-1]
+        bg(bottom, "card")
+        self._sidebar_divider2.configure(bg=t["border"], height=2)
+        for btn in (self._pin_btn, self._theme_btn, self._settings_btn):
+            btn.configure(bg=t["button_bg"], fg=t["fg_dim"], activebackground=t["button_hover"],
+                          activeforeground=t["fg"])
+
+        # status bar
+        bg(self._status_bar, "card")
+        bg(self._status_bar.winfo_children()[0], "card")
+        self._status_dot.configure(bg=t["card"])
+        self._status_label.configure(bg=t["card"], fg=t["muted"])
+        self._debug_capture_btn.configure(
+            bg=t["button_bg"], fg=t["muted"],
+            activebackground=t["button_hover"], activeforeground=t["fg"],
+            disabledforeground=t["border"],
+        )
+        self._bind_hover(self._debug_capture_btn, "button_bg", "button_hover")
 
         # body containers
-        for w in (self._body, self._idle_frame, self._capturing_frame,
+        for w in (self._content, self._body, self._idle_frame, self._capturing_frame,
                   self._not_recognized_frame, self._quest_frame):
             bg(w)
         bg(self._idle_frame.winfo_children()[0])
@@ -494,6 +679,9 @@ class QuestDashboard:
 
         self._set_status(self._status_label.cget("text"), self._current_status_key)
 
+        if self.on_theme_changed:
+            self.on_theme_changed(config.settings.theme)
+
     def _style_card(self, row: tk.Frame, t: dict[str, str]) -> None:
         row.configure(bg=t["bg"])
         row._strip.configure(bg=t[row._accent_key])
@@ -501,7 +689,6 @@ class QuestDashboard:
         content.configure(bg=t["card"])
 
     def _theme_quest_widgets(self, t: dict[str, str]) -> None:
-        # Walk the quest frame's cards and retheme each one + its children.
         for child in self._quest_scroll_frame.winfo_children():
             if isinstance(child, tk.Frame) and hasattr(child, "_strip"):
                 self._style_card(child, t)
@@ -518,11 +705,14 @@ class QuestDashboard:
         for row_f, tag, desc in self._objective_rows:
             row_f.configure(bg=t["card"])
             desc.configure(bg=t["card"], fg=t["fg_dim"])
-            # tag color depends on its objective type, re-applied on render
 
         self._map_name_label.configure(bg=t["card"], fg=t["muted"])
         self._map_label.configure(bg=t["card"])
         self._items_label.configure(bg=t["card"], fg=t["fg_dim"])
+        self._wiki_images_heading.configure(bg=t["card"], fg=t["muted"])
+        self._wiki_thumb_frame.configure(bg=t["card"])
+        for lbl in self._wiki_thumbs:
+            lbl.configure(bg=t["card"])
 
     def _retheme_children(self, widget: tk.Widget, bg_color: str, t: dict[str, str],
                            is_actions: bool = False) -> None:
@@ -531,14 +721,12 @@ class QuestDashboard:
             if isinstance(child, tk.Button) and is_actions:
                 child.configure(bg=t["button_bg"], fg=t["fg_dim"],
                                  activebackground=t["button_hover"], activeforeground=t["fg"])
-            elif isinstance(child, tk.Label):
-                pass  # headings themed individually below
             if isinstance(child, tk.Frame):
                 self._retheme_children(child, bg_color, t, is_actions)
-        # heading labels (first Label child of each card content) get bg + accent fg
         for child in widget.winfo_children():
             if isinstance(child, tk.Label) and child not in (
                 self._quest_title, self._map_name_label, self._items_label,
+                self._wiki_images_heading,
             ):
                 child.configure(bg=bg_color)
 
@@ -566,28 +754,54 @@ class QuestDashboard:
         color = self._theme[_STATUS_COLOR_KEYS.get(key, "muted")]
         self._status_label.configure(text=text, fg=color)
         self._status_dot.itemconfig(self._status_dot_id, fill=color)
+        if key == "capturing" and not self._pulse_on:
+            self._pulse_on = True
+            self._pulse_step()
+        elif key != "capturing":
+            self._pulse_on = False
+        if self.on_status_changed:
+            self.on_status_changed(key, text)
+
+    def _pulse_step(self) -> None:
+        if not self._pulse_on or self._current_status_key != "capturing":
+            self._pulse_on = False
+            return
+        current = self._status_dot.itemcget(self._status_dot_id, "fill")
+        full, dim = self._theme["warning"], self._theme["card"]
+        self._status_dot.itemconfig(self._status_dot_id, fill=(dim if current == full else full))
+        self.root.after(450, self._pulse_step)
 
     def show_idle(self) -> None:
         self._current_view = None
         self._map_photo = None
         self._idle_hint.configure(
             text=f"Press {config.settings.capture_hotkey.upper()} in-game to capture,\n"
-                 f"or search for a quest by name above."
+                 f"or search for a quest by name in the sidebar."
         )
         self._set_status("IDLE", "idle")
         self._show_only(self._idle_frame)
 
     def show_capturing(self) -> None:
+        self._pending_from_recent = False
         self._set_status("CAPTURING...", "capturing")
         self._show_only(self._capturing_frame)
 
     def render(self, view: QuestView | None) -> None:
+        self._set_debug_capture(view.debug_capture_path if view else None)
         if view is None:
             self.show_idle()
         elif not view.recognized:
             self._show_not_recognized(view)
         else:
             self._show_quest(view)
+
+    def _set_debug_capture(self, path: str | None) -> None:
+        self._debug_capture_path = path
+        self._debug_capture_btn.configure(state="normal" if path else "disabled")
+
+    def _open_debug_capture(self) -> None:
+        if self._debug_capture_path:
+            ImagePreview(self, self._debug_capture_path, title="Last capture (detected region in red)")
 
     def _show_not_recognized(self, view: QuestView) -> None:
         self._current_view = view
@@ -604,7 +818,9 @@ class QuestDashboard:
 
         self._set_status("NOT RECOGNIZED", "error")
         self._show_only(self._not_recognized_frame)
-        _play_beep("error")
+        if not self._pending_from_recent:
+            _play_beep("error")
+        self._pending_from_recent = False
 
     def _toggle_debug(self) -> None:
         self._debug_visible = not self._debug_visible
@@ -618,9 +834,8 @@ class QuestDashboard:
     def _show_quest(self, view: QuestView) -> None:
         t = self._theme
         self._current_view = view
-        if not self._history or self._history[0].quest_name != view.quest_name:
-            self._history.appendleft(view)
-            self._recent_combo.configure(values=[v.quest_name for v in self._history])
+        if not self._pending_from_recent:
+            self._remember_recent(view.quest_name)
 
         self._set_status(f"MATCHED ({view.match_confidence:.0%})", "matched")
 
@@ -687,24 +902,37 @@ class QuestDashboard:
             for lbl, info in zip(self._wiki_thumbs, view.location_images):
                 try:
                     img = Image.open(info["path"])
-                    img.thumbnail((150, 100))
+                    img.thumbnail(_WIKI_THUMB_SIZE)
                     photo = ImageTk.PhotoImage(img)
                 except OSError:
                     continue
                 self._wiki_thumb_photos.append(photo)
                 lbl.configure(image=photo, bg=t["card"])
-                lbl.pack(side="left", padx=(0, 8))
-                full_url = info["full_url"]
-                lbl.bind("<Button-1>", lambda _e, u=full_url: webbrowser.open(u))
+                lbl.pack(side="left", padx=(0, 10), pady=(0, 10))
+                self._bind_thumb_hover(lbl)
+                lbl.bind("<Button-1>", lambda _e, i=info: self._open_preview(i))
             if self._wiki_thumb_photos:
-                self._wiki_images_heading.pack(anchor="w", pady=(14, 6))
+                self._wiki_images_heading.pack(anchor="w", pady=(14, 8))
                 self._wiki_thumb_frame.pack(fill="x", pady=(0, 12), anchor="w")
 
         self._wiki_btn.configure(state="normal" if view.wiki_link else "disabled")
 
         self._show_only(self._quest_frame)
+        # Force geometry + scrollregion to resolve synchronously (rather than
+        # waiting for Tk's next idle pass) before resetting scroll -- avoids
+        # a stale/blank-looking canvas if a screenshot or repaint catches the
+        # window mid-relayout right after a state swap.
+        self._quest_scroll_frame.update_idletasks()
+        self._quest_canvas.configure(scrollregion=self._quest_canvas.bbox("all"))
         self._quest_canvas.yview_moveto(0)
-        _play_beep("match")
+        if not self._pending_from_recent:
+            _play_beep("match")
+        self._pending_from_recent = False
+
+    def _bind_thumb_hover(self, lbl: tk.Label) -> None:
+        lbl.configure(highlightthickness=2, highlightbackground=self._theme["card"])
+        lbl.bind("<Enter>", lambda _e: lbl.configure(highlightbackground=self._theme["accent"]))
+        lbl.bind("<Leave>", lambda _e: lbl.configure(highlightbackground=self._theme["card"]))
 
     def _map_row_widget(self) -> tk.Frame:
         # The map card frame, used as the `before=` anchor for the items card
@@ -717,28 +945,47 @@ class QuestDashboard:
 
     # -- interactions ----------------------------------------------------
 
-    def _toggle_pin(self) -> None:
+    def toggle_pin(self) -> None:
         config.settings.always_on_top = not config.settings.always_on_top
         config.settings.save()
         self.apply_topmost()
 
+    def toggle_theme(self) -> None:
+        config.settings.theme = "light" if config.settings.theme == "dark" else "dark"
+        config.settings.save()
+        self.apply_theme()
+
+    def _trigger_lookup(self, name: str, from_recent: bool = False) -> None:
+        if self.on_search is None:
+            return
+        self.show_capturing()  # resets self._pending_from_recent to False
+        self._pending_from_recent = from_recent
+        self.on_search(name)
+
     def _submit_search(self) -> None:
         text = self._search_var.get().strip()
-        if not text or self.on_search is None:
-            return
-        self.show_capturing()
-        self.on_search(text)
+        if text:
+            self._trigger_lookup(text)
 
-    def _on_recent_selected(self, _event=None) -> None:
-        name = self._recent_var.get()
-        for v in self._history:
-            if v.quest_name == name:
-                self._show_quest(v)
-                break
+    def _on_recent_listbox_select(self, _event=None) -> None:
+        selection = self._recent_listbox.curselection()
+        if not selection:
+            return
+        name = self._recent_listbox.get(selection[0])
+        # Revisiting a recent entry shouldn't re-sort the list out from under
+        # you or play the match sound -- it's not a new capture, just a look
+        # back at something already found.
+        self._trigger_lookup(name, from_recent=True)
 
     def _open_wiki(self) -> None:
         if self._current_view and self._current_view.wiki_link:
             webbrowser.open(self._current_view.wiki_link)
+
+    def _open_preview(self, info: dict) -> None:
+        title = info.get("title", "").replace("File:", "")
+        preview = ImagePreview(self, info["path"], title=title)
+        if self.on_preview_request:
+            self.on_preview_request(info, preview)
 
     def _copy_brief(self) -> None:
         v = self._current_view
@@ -774,16 +1021,271 @@ class QuestDashboard:
     def _on_resize(self, event: tk.Event) -> None:
         if event.widget is not self.root:
             return
-        wrap_width = max(event.width - 100, 200)
+        wrap_width = max(event.width - _SIDEBAR_WIDTH - 100, 200)
         for lbl in (self._idle_hint, self._nr_label, self._quest_title, self._items_label):
             lbl.configure(wraplength=wrap_width)
         for _row_f, _tag, desc in self._objective_rows:
             desc.configure(wraplength=max(wrap_width - 80, 160))
 
-    # -- settings dialog ---------------------------------------------------
+    # -- dialogs ---------------------------------------------------
 
     def open_settings(self) -> None:
         SettingsDialog(self)
+
+
+class ImagePreview:
+    """In-window image viewer for a wiki guide image, opened on thumbnail click.
+
+    Not a separate OS window -- a backdrop + card placed on top of the
+    dashboard's own content via .place(), so the preview visually stays
+    "inside" the app instead of popping a second window. Shows the
+    already-cached thumbnail immediately, then main.py (via
+    dashboard.on_preview_request) can call set_image() again once a
+    higher-resolution rendition has been fetched in the background.
+    """
+
+    def __init__(self, dashboard: QuestDashboard, image_path: str, title: str = ""):
+        self.dashboard = dashboard
+        root = dashboard.root
+        t = theme_module.get_theme(config.settings.theme)
+
+        self.backdrop = tk.Frame(root, bg="black")
+        self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
+        self.backdrop.lift()
+
+        self.card = tk.Frame(self.backdrop, bg=t["card"], highlightthickness=2,
+                              highlightbackground=t["accent"])
+        self.card.place(relx=0.5, rely=0.5, anchor="center")
+
+        bar = tk.Frame(self.card, bg=t["card"])
+        bar.pack(fill="x")
+        tk.Label(bar, text=title.upper() or "PREVIEW", bg=t["card"], fg=t["fg_dim"],
+                 font=("Segoe UI", 10, "bold")).pack(side="left", padx=14, pady=10)
+        close_btn = tk.Button(
+            bar, text="✕  CLOSE", command=self.close, relief="flat", bd=0, cursor="hand2",
+            bg=t["card"], fg=t["fg_dim"], activebackground=t["button_hover"],
+            activeforeground=t["fg"], font=("Segoe UI", 9, "bold"), padx=10,
+        )
+        close_btn.pack(side="right", padx=8)
+        close_btn.bind("<Enter>", lambda _e: close_btn.configure(fg=t["error"]))
+        close_btn.bind("<Leave>", lambda _e: close_btn.configure(fg=t["fg_dim"]))
+
+        self._image_label = tk.Label(self.card, bg=t["card"])
+        self._image_label.pack(padx=18, pady=(0, 18))
+        self._photo: ImageTk.PhotoImage | None = None
+
+        self.set_image(image_path)
+
+        # click the dimmed backdrop (not the card) to dismiss
+        self.backdrop.bind("<Button-1>", lambda _e: self.close())
+        self.card.bind("<Button-1>", lambda _e: "break")
+        self._escape_token = root.bind("<Escape>", lambda _e: self.close(), add="+")
+
+    def set_image(self, path: str) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            img = Image.open(path)
+        except OSError:
+            return
+
+        # Scale to the same target box every time, whether this is the small
+        # cached thumbnail shown instantly or the higher-res version swapped
+        # in moments later -- img.thumbnail() only ever shrinks, so sizing
+        # each call independently made the preview visibly grow when the
+        # sharper image arrived instead of just looking crisper in place.
+        box_w, box_h = self._target_box()
+        scale = min(box_w / img.width, box_h / img.height)
+        size = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
+        img = img.resize(size, Image.Resampling.LANCZOS)
+
+        self._photo = ImageTk.PhotoImage(img)
+        self._image_label.configure(image=self._photo)
+
+    def _target_box(self) -> tuple[int, int]:
+        root = self.dashboard.root
+        max_w = max(root.winfo_width() - 160, 400)
+        max_h = max(root.winfo_height() - 160, 300)
+        return min(max_w, 1300), min(max_h, 900)
+
+    def winfo_exists(self) -> bool:
+        return self.backdrop.winfo_exists()
+
+    def close(self) -> None:
+        if self.winfo_exists():
+            self.dashboard.root.unbind("<Escape>", self._escape_token)
+            self.backdrop.destroy()
+
+
+class _ScreenOverlayBase(tk.Toplevel):
+    """Shared plumbing for the region selector and color picker: a real,
+    normally-decorated window (title bar, taskbar entry, native close
+    button) sized to cover the virtual desktop.
+
+    Earlier versions used an undecorated (overrideredirect) borderless
+    window instead, combined with iconifying the dashboard right before
+    creating it. On Windows that combination could end up with the overlay
+    never actually receiving focus or input -- an invisible-but-present
+    window with no way to click through it and, because it had no window
+    chrome at all, no way to close it either. A normal window can't get
+    stuck like that: there's always a real, OS-drawn close button.
+
+    Any exception during setup destroys the (possibly half-built) window
+    and reports cancellation instead of leaving a broken window on screen.
+    """
+
+    def _init_overlay(self, on_cancelled) -> dict | None:
+        self.on_cancelled = on_cancelled
+        self.title("Tarkov Quest Helper")
+        self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _e: self._cancel())
+
+        try:
+            rect = capture.get_virtual_desktop_rect()
+            self.geometry(f"{rect['width']}x{rect['height']}+{rect['left']}+{rect['top']}")
+            return rect
+        except Exception:  # noqa: BLE001 -- never leave a broken window on screen
+            self.destroy()
+            if on_cancelled:
+                on_cancelled()
+            return None
+
+    def _cancel(self) -> None:
+        self.destroy()
+        if self.on_cancelled:
+            self.on_cancelled()
+
+
+class RegionSelector(_ScreenOverlayBase):
+    """Drag out a capture region on a real (decorated) full-desktop window.
+
+    This is what actually fixes "it scanned the wrong text" -- restricting
+    capture to just the in-game task detail panel means OCR only ever sees
+    the clicked quest's title, instead of every trader name, tab label, and
+    other quest in the list competing for attention.
+    """
+
+    def __init__(self, master: tk.Misc, on_selected, on_cancelled=None):
+        super().__init__(master)
+        self.on_selected = on_selected
+        rect = self._init_overlay(on_cancelled)
+        if rect is None:
+            return
+        self._origin = (rect["left"], rect["top"])
+
+        top_bar = tk.Frame(self, bg="#141414")
+        top_bar.pack(fill="x")
+        tk.Label(
+            top_bar, text="Drag a box around the quest panel  --  Esc or Cancel to abort",
+            bg="#141414", fg="white", font=("Segoe UI", 11, "bold"),
+        ).pack(side="left", padx=14, pady=10)
+        tk.Button(top_bar, text="CANCEL", command=self._cancel, relief="flat", bd=0,
+                  cursor="hand2", bg="#2a2a2d", fg="white", padx=12, pady=4,
+                  ).pack(side="right", padx=10)
+
+        self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+
+        self._start: tuple[int, int] | None = None
+        self._rect_id: int | None = None
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.lift()
+        self.focus_force()
+
+    def _on_press(self, event: tk.Event) -> None:
+        self._start = (event.x, event.y)
+        if self._rect_id is not None:
+            self.canvas.delete(self._rect_id)
+        self._rect_id = self.canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline="#d2af78", width=2
+        )
+
+    def _on_drag(self, event: tk.Event) -> None:
+        if self._start is not None and self._rect_id is not None:
+            x0, y0 = self._start
+            self.canvas.coords(self._rect_id, x0, y0, event.x, event.y)
+
+    def _on_release(self, event: tk.Event) -> None:
+        if self._start is None:
+            return
+        x0, y0 = self._start
+        x1, y1 = event.x, event.y
+        left, top = min(x0, x1), min(y0, y1)
+        width, height = abs(x1 - x0), abs(y1 - y0)
+        self.destroy()
+
+        if width < 20 or height < 20:
+            if self.on_cancelled:
+                self.on_cancelled()
+            return
+
+        region = {
+            "left": self._origin[0] + left,
+            "top": self._origin[1] + top,
+            "width": width,
+            "height": height,
+        }
+        self.on_selected(region)
+
+
+class ColorPicker(_ScreenOverlayBase):
+    """Shows a live screenshot on a real (decorated) window to click on --
+    measures the actual pixel color at the click instead of guessing one.
+
+    This exists because highlight.py's default color range is a guess (no
+    way to sample a user's actual screen from here), and a guess can
+    legitimately miss a real game's exact tint. Clicking the real
+    highlighted row's background calibrates detection against a real,
+    known-correct value instead.
+    """
+
+    def __init__(self, master: tk.Misc, on_picked, on_cancelled=None):
+        super().__init__(master)
+        self.on_picked = on_picked
+        rect = self._init_overlay(on_cancelled)
+        if rect is None:
+            return
+
+        try:
+            self._screenshot = capture.capture_screen(region=rect)
+            self._photo = ImageTk.PhotoImage(self._screenshot)
+        except Exception:  # noqa: BLE001 -- never leave a broken window on screen
+            self.destroy()
+            if on_cancelled:
+                on_cancelled()
+            return
+
+        top_bar = tk.Frame(self, bg="#141414")
+        top_bar.pack(fill="x")
+        tk.Label(
+            top_bar, text="Click the highlighted quest row's background  --  Esc or Cancel to abort",
+            bg="#141414", fg="white", font=("Segoe UI", 11, "bold"),
+        ).pack(side="left", padx=14, pady=10)
+        tk.Button(top_bar, text="CANCEL", command=self._cancel, relief="flat", bd=0,
+                  cursor="hand2", bg="#2a2a2d", fg="white", padx=12, pady=4,
+                  ).pack(side="right", padx=10)
+
+        self.canvas = tk.Canvas(self, highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+
+        self.canvas.bind("<Button-1>", self._on_click)
+        self.lift()
+        self.focus_force()
+
+    def _on_click(self, event: tk.Event) -> None:
+        try:
+            color = tuple(self._screenshot.getpixel((event.x, event.y))[:3])
+        except (IndexError, ValueError):
+            color = None
+        self.destroy()
+        if color:
+            self.on_picked(color)
+        elif self.on_cancelled:
+            self.on_cancelled()
 
 
 class SettingsDialog(tk.Toplevel):
@@ -798,6 +1300,7 @@ class SettingsDialog(tk.Toplevel):
         self.grab_set()
 
         t = theme_module.get_theme(config.settings.theme)
+        self.t = t
         self.configure(bg=t["bg"])
 
         form = tk.Frame(self, bg=t["bg"], padx=24, pady=20)
@@ -807,6 +1310,8 @@ class SettingsDialog(tk.Toplevel):
                  bg=t["bg"], fg=t["accent"]).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
 
         s = config.settings
+        self._pending_region = dict(s.capture_region) if s.capture_region else None
+        self._pending_highlight_color = list(s.highlight_color) if s.highlight_color else None
 
         self._capture_hotkey = tk.StringVar(value=s.capture_hotkey)
         self._dismiss_hotkey = tk.StringVar(value=s.dismiss_hotkey)
@@ -853,6 +1358,49 @@ class SettingsDialog(tk.Toplevel):
                          state="readonly"),
         )
 
+        capture_monitor_labels = ["All monitors (default)"] + monitor_labels
+        self._capture_monitor_var = tk.StringVar()
+        cap_idx = s.capture_monitor_index
+        if cap_idx and 1 <= cap_idx <= len(monitor_labels):
+            self._capture_monitor_var.set(monitor_labels[cap_idx - 1])
+        else:
+            self._capture_monitor_var.set(capture_monitor_labels[0])
+        add_row(
+            "Capture monitor",
+            ttk.Combobox(form, textvariable=self._capture_monitor_var,
+                         values=capture_monitor_labels, state="readonly"),
+        )
+
+        region_frame = tk.Frame(form, bg=t["bg"])
+        self._region_label = tk.Label(region_frame, text=self._region_summary(),
+                                       bg=t["bg"], fg=t["muted"], font=("Segoe UI", 9),
+                                       anchor="w", wraplength=220, justify="left")
+        self._region_label.pack(side="left", fill="x", expand=True)
+        region_btns = tk.Frame(region_frame, bg=t["bg"])
+        region_btns.pack(side="left", padx=(8, 0))
+        tk.Button(region_btns, text="SELECT...", relief="flat", bd=0, cursor="hand2",
+                  bg=t["button_bg"], fg=t["fg_dim"], font=("Segoe UI", 8, "bold"),
+                  padx=8, pady=4, command=self._select_region).pack(side="top", fill="x")
+        tk.Button(region_btns, text="CLEAR", relief="flat", bd=0, cursor="hand2",
+                  bg=t["button_bg"], fg=t["fg_dim"], font=("Segoe UI", 8, "bold"),
+                  padx=8, pady=4, command=self._clear_region).pack(side="top", fill="x", pady=(4, 0))
+        add_row("Capture region", region_frame)
+
+        color_frame = tk.Frame(form, bg=t["bg"])
+        self._color_label = tk.Label(color_frame, text=self._highlight_color_summary(),
+                                      bg=t["bg"], fg=t["muted"], font=("Segoe UI", 9),
+                                      anchor="w", wraplength=220, justify="left")
+        self._color_label.pack(side="left", fill="x", expand=True)
+        color_btns = tk.Frame(color_frame, bg=t["bg"])
+        color_btns.pack(side="left", padx=(8, 0))
+        tk.Button(color_btns, text="CALIBRATE...", relief="flat", bd=0, cursor="hand2",
+                  bg=t["button_bg"], fg=t["fg_dim"], font=("Segoe UI", 8, "bold"),
+                  padx=8, pady=4, command=self._calibrate_highlight_color).pack(side="top", fill="x")
+        tk.Button(color_btns, text="RESET", relief="flat", bd=0, cursor="hand2",
+                  bg=t["button_bg"], fg=t["fg_dim"], font=("Segoe UI", 8, "bold"),
+                  padx=8, pady=4, command=self._reset_highlight_color).pack(side="top", fill="x", pady=(4, 0))
+        add_row("Highlight color", color_frame)
+
         size_frame = tk.Frame(form, bg=t["bg"])
         ttk.Scale(size_frame, from_=0.5, to=1.0, variable=self._size_fraction,
                   orient="horizontal").pack(side="left", fill="x", expand=True)
@@ -890,11 +1438,88 @@ class SettingsDialog(tk.Toplevel):
                   bg=t["accent"], fg=t["card"], font=("Segoe UI", 9, "bold"),
                   padx=14, pady=6, command=self._save).pack(side="right")
 
+        _fade_in(self)
+
     def _update_size_readout(self, *_args) -> None:
         self._size_readout.configure(text=f"{self._size_fraction.get():.0%}")
 
     def _update_thresh_readout(self, *_args) -> None:
         self._thresh_readout.configure(text=f"{self._threshold.get():.0%}")
+
+    def _region_summary(self) -> str:
+        r = self._pending_region
+        if not r:
+            return "Full screen (all monitors) -- default, no setup needed"
+        return f"{r['width']}x{r['height']} at ({r['left']}, {r['top']})"
+
+    def _select_region(self) -> None:
+        # This dialog is modal (grab_set() in __init__) -- withdrawing it
+        # without releasing that grab first leaves it "invisible but still
+        # exclusively owning all input app-wide", which is why the selector
+        # opened but couldn't be clicked or closed at all: every event was
+        # still being routed to this now-hidden window instead.
+        self.grab_release()
+        self.withdraw()
+        self.dashboard.root.withdraw()
+
+        def restore() -> None:
+            self.dashboard.root.deiconify()
+            self.deiconify()
+            self.grab_set()
+            self.lift()
+            self.focus_force()
+
+        def done(region: dict) -> None:
+            self._pending_region = region
+            self._region_label.configure(text=self._region_summary())
+            restore()
+
+        def cancelled() -> None:
+            restore()
+
+        # give the window manager a beat to actually hide these windows
+        # before covering the screen, so the game (or whatever's behind us)
+        # is visible in the selector.
+        self.after(200, lambda: RegionSelector(self.dashboard.root, done, cancelled))
+
+    def _clear_region(self) -> None:
+        self._pending_region = None
+        self._region_label.configure(text=self._region_summary())
+
+    def _highlight_color_summary(self) -> str:
+        c = self._pending_highlight_color
+        if not c:
+            return "Not calibrated -- using a generic guessed color range"
+        return f"Calibrated: RGB({c[0]}, {c[1]}, {c[2]})"
+
+    def _calibrate_highlight_color(self) -> None:
+        # See the matching comment in _select_region -- releasing the modal
+        # grab before hiding this dialog is what actually fixes the picker
+        # being unresponsive/unclosable.
+        self.grab_release()
+        self.withdraw()
+        self.dashboard.root.withdraw()
+
+        def restore() -> None:
+            self.dashboard.root.deiconify()
+            self.deiconify()
+            self.grab_set()
+            self.lift()
+            self.focus_force()
+
+        def done(color: tuple[int, int, int]) -> None:
+            self._pending_highlight_color = list(color)
+            self._color_label.configure(text=self._highlight_color_summary())
+            restore()
+
+        def cancelled() -> None:
+            restore()
+
+        self.after(200, lambda: ColorPicker(self.dashboard.root, done, cancelled))
+
+    def _reset_highlight_color(self) -> None:
+        self._pending_highlight_color = None
+        self._color_label.configure(text=self._highlight_color_summary())
 
     def _save(self) -> None:
         s = config.settings
@@ -910,10 +1535,17 @@ class SettingsDialog(tk.Toplevel):
         s.sound_enabled = self._sound_enabled.get()
         s.match_confidence_threshold = round(self._threshold.get(), 2)
         s.dashboard_size_fraction = round(self._size_fraction.get(), 2)
+        s.capture_region = self._pending_region
+        s.highlight_color = self._pending_highlight_color
 
         label = self._monitor_var.get()
         if label:
             s.dashboard_monitor_index = int(label.split(":")[0])
+
+        cap_label = self._capture_monitor_var.get()
+        s.capture_monitor_index = (
+            int(cap_label.split(":")[0]) if cap_label and ":" in cap_label else None
+        )
 
         s.save()
 

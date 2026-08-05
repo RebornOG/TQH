@@ -158,3 +158,24 @@ def get_cached_thumbnail(url: str) -> str | None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(resp.content)
     return str(dest)
+
+
+def get_larger_rendition(file_title: str, width: int = 1400) -> str | None:
+    """Fetch (once, cached) a bigger rendition of a wiki image, for the
+    in-app preview dialog -- the small gallery thumbnails are only
+    THUMB_WIDTH px wide, too soft to view large.
+    """
+    title = file_title if file_title.startswith("File:") else f"File:{file_title}"
+    try:
+        info = _get({
+            "action": "query", "titles": title, "prop": "imageinfo",
+            "iiprop": "url", "iiurlwidth": width,
+        })
+        page = next(iter(info.get("query", {}).get("pages", {}).values()), {})
+        imageinfo = page.get("imageinfo")
+        if not imageinfo:
+            return None
+        url = imageinfo[0].get("thumburl") or imageinfo[0].get("url")
+    except (requests.RequestException, KeyError, StopIteration):
+        return None
+    return get_cached_thumbnail(url)

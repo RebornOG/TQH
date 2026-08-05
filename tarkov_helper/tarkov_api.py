@@ -184,6 +184,25 @@ def get_all_tasks(force_refresh: bool = False) -> list[dict[str, Any]]:
     return _fetch_all_tasks()
 
 
+def _match_score(candidate_lower: str, name_lower: str) -> float:
+    """difflib ratio, penalized by how different the two lengths are.
+
+    Plain SequenceMatcher.ratio() is length-normalized in a way that lets a
+    much shorter candidate score deceptively high against a longer query
+    just by being a clean substring -- e.g. "fuel crisis" vs "Crisis"
+    scores 0.71 on ratio() alone despite "Crisis" accounting for barely
+    half the query and dropping an entire word. Multiplying by the
+    shorter/longer length ratio pushes mismatched-length pairs down
+    sharply while leaving same-length (or near-same-length, e.g. minor OCR
+    noise) pairs essentially untouched.
+    """
+    ratio = difflib.SequenceMatcher(None, candidate_lower, name_lower).ratio()
+    shorter, longer = sorted((len(candidate_lower), len(name_lower)))
+    if longer == 0:
+        return 0.0
+    return ratio * (shorter / longer)
+
+
 def find_best_match(
     candidates: list[str],
     tasks: list[dict[str, Any]],
@@ -203,7 +222,7 @@ def find_best_match(
         candidate_lower = candidate.lower()
         for task in tasks:
             name = task.get("name") or ""
-            score = difflib.SequenceMatcher(None, candidate_lower, name.lower()).ratio()
+            score = _match_score(candidate_lower, name.lower())
             if best is None or score > best.score:
                 best = QuestMatch(task=task, score=score, matched_candidate=candidate)
 
