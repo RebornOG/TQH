@@ -1,0 +1,2 @@
+# Build-time only -- not needed to run the app from source, only to package it.
+pyinstaller>=6.0
