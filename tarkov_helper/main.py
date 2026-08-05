@@ -22,7 +22,7 @@ import threading
 
 from PIL import Image
 
-from . import capture, config, highlight, ocr, overlay, tarkov_api, wiki
+from . import capture, config, highlight, ocr, overlay, progress, tarkov_api, wiki
 
 
 def _find_local_map_image(normalized_name: str | None) -> str | None:
@@ -50,7 +50,10 @@ def _build_location_images(wiki_link: str | None) -> list[dict[str, str]]:
 
 
 def _view_for_match(
-    match: tarkov_api.QuestMatch, raw_ocr_text: str = "", debug_capture_path: str | None = None,
+    match: tarkov_api.QuestMatch,
+    all_tasks: list[dict],
+    raw_ocr_text: str = "",
+    debug_capture_path: str | None = None,
 ) -> overlay.QuestView:
     task = match.task
     map_info = task.get("map") or {}
@@ -59,6 +62,7 @@ def _view_for_match(
 
     return overlay.QuestView(
         recognized=True,
+        quest_id=task.get("id"),
         quest_name=task["name"],
         trader_name=trader_info.get("name"),
         match_confidence=match.score,
@@ -70,6 +74,7 @@ def _view_for_match(
         map_name=map_info.get("name"),
         map_image_path=_find_local_map_image(map_info.get("normalizedName")),
         location_images=_build_location_images(wiki_link),
+        unlocks_next=tarkov_api.find_unlocks(task, all_tasks),
         wiki_link=wiki_link,
         raw_ocr_text=raw_ocr_text,
         debug_capture_path=debug_capture_path,
@@ -150,7 +155,43 @@ def build_quest_view(
             debug_capture_path=debug_path,
         )
 
-    return _view_for_match(match, raw_ocr_text=text, debug_capture_path=debug_path)
+    return _view_for_match(match, tasks, raw_ocr_text=text, debug_capture_path=debug_path)
+
+
+def _progress_counts(all_tasks: list[dict]) -> tuple[int, int, int, int]:
+    """(kappa_done, kappa_total, lightkeeper_done, lightkeeper_total), where
+    "done" means marked complete with the Mark Complete button (see
+    progress.py) -- self-reported, never read from the game.
+    """
+    completed = progress.get_completed_quest_ids()
+    kappa_total = kappa_done = lightkeeper_total = lightkeeper_done = 0
+    for task in all_tasks:
+        task_id = task.get("id")
+        if task.get("kappaRequired"):
+            kappa_total += 1
+            if task_id in completed:
+                kappa_done += 1
+        if task.get("lightkeeperRequired"):
+            lightkeeper_total += 1
+            if task_id in completed:
+                lightkeeper_done += 1
+    return kappa_done, kappa_total, lightkeeper_done, lightkeeper_total
+
+
+def _refresh_progress_counters(dashboard: overlay.QuestDashboard) -> None:
+    """Recompute Kappa/Lightkeeper counters and push them to the sidebar.
+
+    Safe to call from a background thread -- only the final UI update is
+    marshalled onto the Tk thread. Swallows API errors since this is a
+    best-effort sidebar refresh, not something that should ever interrupt
+    the main capture/search flow.
+    """
+    try:
+        tasks = tarkov_api.get_all_tasks()
+    except tarkov_api.TarkovApiError:
+        return
+    counts = _progress_counts(tasks)
+    dashboard.root.after(0, lambda: dashboard.update_progress_counters(*counts))
 
 
 def build_quest_view_from_name(name: str) -> overlay.QuestView:
@@ -164,7 +205,7 @@ def build_quest_view_from_name(name: str) -> overlay.QuestView:
             not_recognized_reason=f'No quest found matching "{name}"',
         )
 
-    return _view_for_match(match)
+    return _view_for_match(match, tasks)
 
 
 def _wire_preview(dashboard: overlay.QuestDashboard) -> None:
@@ -205,7 +246,10 @@ def run_test_pipeline(image_path: str) -> None:
 
     dashboard = overlay.QuestDashboard()
     _wire_preview(dashboard)
+    dashboard.on_reset_progress = lambda: _refresh_progress_counters(dashboard)
+    dashboard.on_quest_completed_changed = lambda: _refresh_progress_counters(dashboard)
     dashboard.render(view)
+    _refresh_progress_counters(dashboard)
     dashboard.root.mainloop()
 
 
@@ -250,6 +294,9 @@ def run_live() -> None:
 
     dashboard = overlay.QuestDashboard()
     _wire_preview(dashboard)
+    dashboard.on_reset_progress = lambda: _refresh_progress_counters(dashboard)
+    dashboard.on_quest_completed_changed = lambda: _refresh_progress_counters(dashboard)
+    threading.Thread(target=lambda: _refresh_progress_counters(dashboard), daemon=True).start()
 
     def run_in_worker(job) -> None:
         def worker() -> None:

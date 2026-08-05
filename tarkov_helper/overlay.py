@@ -17,12 +17,12 @@ import threading
 import tkinter as tk
 import webbrowser
 from dataclasses import dataclass, field
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Callable
 
 from PIL import Image, ImageDraw, ImageTk
 
-from . import capture, config
+from . import capture, config, progress
 from . import theme as theme_module
 
 
@@ -31,17 +31,19 @@ class QuestView:
     """Everything the dashboard needs to render, decoupled from API/OCR shapes."""
 
     recognized: bool
+    quest_id: str | None = None
     quest_name: str = ""
     trader_name: str | None = None
     match_confidence: float = 0.0
     min_player_level: int | None = None
     kappa_required: bool = False
     lightkeeper_required: bool = False
-    objectives: list[tuple[str, str]] = field(default_factory=list)
+    objectives: list[tuple[str, str]] = field(default_factory=list)  # (type, description)
     required_items: list[str] = field(default_factory=list)
     map_name: str | None = None
     map_image_path: str | None = None
     location_images: list[dict[str, str]] = field(default_factory=list)
+    unlocks_next: list[str] = field(default_factory=list)
     wiki_link: str | None = None
     not_recognized_reason: str = "Quest not recognized"
     raw_ocr_text: str = ""
@@ -207,6 +209,8 @@ class QuestDashboard:
         self.on_preview_request: Callable[[dict, "ImagePreview"], None] | None = None
         self.on_status_changed: Callable[[str, str], None] | None = None  # (key, text)
         self.on_theme_changed: Callable[[str], None] | None = None
+        self.on_reset_progress: Callable[[], None] | None = None
+        self.on_quest_completed_changed: Callable[[], None] | None = None
 
         self._map_max_size = self._compute_geometry()
         self._build_widgets()
@@ -248,6 +252,26 @@ class QuestDashboard:
         self._recent_listbox.delete(0, "end")
         for name in self._recent_names:
             self._recent_listbox.insert("end", name)
+
+    def update_progress_counters(
+        self, kappa_seen: int, kappa_total: int, lightkeeper_seen: int, lightkeeper_total: int,
+    ) -> None:
+        """Self-reported: counts quests looked up in this tool, not actual
+        in-game completion (see progress.py).
+        """
+        self._kappa_label.configure(text=f"KAPPA        {kappa_seen}/{kappa_total} done")
+        self._lightkeeper_label.configure(
+            text=f"LIGHTKEEPER  {lightkeeper_seen}/{lightkeeper_total} done"
+        )
+
+    def reset_progress(self) -> None:
+        """Clear self-reported progress and recent-quest history (e.g. new wipe)."""
+        progress.reset_all()
+        self._recent_names = []
+        self._refresh_recent_listbox()
+        self._save_recent()
+        if self.on_reset_progress:
+            self.on_reset_progress()
 
     # -- placement -----------------------------------------------------
 
@@ -361,6 +385,24 @@ class QuestDashboard:
             command=self._submit_search, font=("Segoe UI", 9, "bold"), pady=7,
         )
         self._search_btn.pack(fill="x", pady=(8, 0))
+
+        progress_label_row = tk.Frame(sidebar)
+        progress_label_row.pack(fill="x", padx=18, pady=(20, 6))
+        tk.Label(progress_label_row, text="PROGRESS", font=("Segoe UI", 9, "bold")).pack(
+            side="left"
+        )
+        self._progress_section_label = progress_label_row.winfo_children()[0]
+
+        progress_wrap = tk.Frame(sidebar)
+        progress_wrap.pack(fill="x", padx=18)
+        self._kappa_label = tk.Label(
+            progress_wrap, text="KAPPA        --/-- done", font=("Segoe UI", 10), anchor="w"
+        )
+        self._kappa_label.pack(fill="x", pady=(0, 2))
+        self._lightkeeper_label = tk.Label(
+            progress_wrap, text="LIGHTKEEPER  --/-- done", font=("Segoe UI", 10), anchor="w"
+        )
+        self._lightkeeper_label.pack(fill="x")
 
         recent_label_row = tk.Frame(sidebar)
         recent_label_row.pack(fill="x", padx=18, pady=(20, 6))
@@ -498,6 +540,16 @@ class QuestDashboard:
         self._kappa_badge = self._make_badge(badges_row)
         self._lk_badge = self._make_badge(badges_row)
 
+        complete_row = tk.Frame(header_content)
+        complete_row.pack(fill="x", pady=(0, 12))
+        # Self-reported only -- this app never reads game state, so this is
+        # a manual bookkeeping button, not real completion detection.
+        self._complete_btn = tk.Button(
+            complete_row, text="MARK COMPLETE", relief="flat", bd=0, cursor="hand2",
+            command=self._toggle_quest_complete, font=("Segoe UI", 9, "bold"), padx=14, pady=7,
+        )
+        self._complete_btn.pack(side="left")
+
         # --- objectives card ---
         obj_row, obj_content = self._card(scroll_frame, "accent")
         obj_row.pack(fill="x", pady=(0, 14))
@@ -524,8 +576,18 @@ class QuestDashboard:
                                       anchor="w", justify="left", wraplength=1)
         self._items_label.pack(fill="x", pady=(0, 10))
 
+        # --- unlocks next card ---
+        self._unlocks_row, unlocks_content = self._card(scroll_frame, "success")
+        tk.Label(unlocks_content, text="UNLOCKS NEXT", font=("Segoe UI", 10, "bold")).pack(
+            anchor="w", pady=(10, 6)
+        )
+        self._unlocks_label = tk.Label(unlocks_content, text="", font=("Segoe UI", 11),
+                                        anchor="w", justify="left", wraplength=1)
+        self._unlocks_label.pack(fill="x", pady=(0, 10))
+
         # --- map card ---
         map_row, map_content = self._card(scroll_frame, "accent")
+        self._map_row = map_row
         map_row.pack(fill="x", pady=(0, 14))
         tk.Label(map_content, text="LOCATION", font=("Segoe UI", 10, "bold")).pack(
             anchor="w", pady=(10, 6)
@@ -613,7 +675,8 @@ class QuestDashboard:
         bg(self.root)
         bg(self._sidebar, "card")
         for frame in (self._sidebar.winfo_children()[0], self._sidebar.winfo_children()[2],
-                      self._sidebar.winfo_children()[3], self._sidebar.winfo_children()[5]):
+                      self._sidebar.winfo_children()[3], self._sidebar.winfo_children()[4],
+                      self._sidebar.winfo_children()[5], self._sidebar.winfo_children()[7]):
             bg(frame, "card")
         self._sidebar_icon_label.configure(bg=t["card"])
         top_title = self._sidebar.winfo_children()[0].winfo_children()[1]
@@ -626,6 +689,10 @@ class QuestDashboard:
         self._search_btn.configure(bg=t["accent"], fg=t["card"], activebackground=t["accent_hover"],
                                     activeforeground=t["card"])
         self._bind_hover(self._search_btn, "accent", "accent_hover")
+
+        self._progress_section_label.configure(bg=t["card"], fg=t["muted"])
+        self._kappa_label.configure(bg=t["card"], fg=t["fg_dim"])
+        self._lightkeeper_label.configure(bg=t["card"], fg=t["fg_dim"])
 
         self._recent_label.configure(bg=t["card"], fg=t["muted"])
         self._recent_listbox.configure(
@@ -702,13 +769,17 @@ class QuestDashboard:
         for badge in (self._trader_badge, self._level_badge, self._kappa_badge, self._lk_badge):
             badge.configure(bg=t["accent_dim"], fg=t["accent"])
 
+        self._apply_complete_button_style(
+            progress.is_quest_completed(self._current_view.quest_id) if self._current_view else False
+        )
+
         for row_f, tag, desc in self._objective_rows:
             row_f.configure(bg=t["card"])
-            desc.configure(bg=t["card"], fg=t["fg_dim"])
 
         self._map_name_label.configure(bg=t["card"], fg=t["muted"])
         self._map_label.configure(bg=t["card"])
         self._items_label.configure(bg=t["card"], fg=t["fg_dim"])
+        self._unlocks_label.configure(bg=t["card"], fg=t["fg_dim"])
         self._wiki_images_heading.configure(bg=t["card"], fg=t["muted"])
         self._wiki_thumb_frame.configure(bg=t["card"])
         for lbl in self._wiki_thumbs:
@@ -726,7 +797,7 @@ class QuestDashboard:
         for child in widget.winfo_children():
             if isinstance(child, tk.Label) and child not in (
                 self._quest_title, self._map_name_label, self._items_label,
-                self._wiki_images_heading,
+                self._unlocks_label, self._wiki_images_heading,
             ):
                 child.configure(bg=bg_color)
 
@@ -857,6 +928,9 @@ class QuestDashboard:
             self._lk_badge.configure(text="LIGHTKEEPER")
             self._lk_badge.pack(side="left", padx=(0, 6))
 
+        self._apply_complete_button_style(progress.is_quest_completed(view.quest_id))
+        self._complete_btn.configure(state="normal" if view.quest_id else "disabled")
+
         for row_f, tag, desc in self._objective_rows:
             row_f.pack_forget()
         for (obj_type, description), (row_f, tag, desc) in zip(
@@ -873,10 +947,16 @@ class QuestDashboard:
             row_f.pack(fill="x", anchor="w")
 
         if view.required_items:
-            self._items_row.pack(fill="x", pady=(0, 14), before=self._map_row_widget())
+            self._items_row.pack(fill="x", pady=(0, 14), before=self._map_row)
             self._items_label.configure(text="\n".join(f"•  {i}" for i in view.required_items))
         else:
             self._items_row.pack_forget()
+
+        if view.unlocks_next:
+            self._unlocks_row.pack(fill="x", pady=(0, 14), before=self._map_row)
+            self._unlocks_label.configure(text="\n".join(f"•  {n}" for n in view.unlocks_next))
+        else:
+            self._unlocks_row.pack_forget()
 
         self._map_name_label.configure(text=view.map_name or "Unknown")
         if view.map_image_path:
@@ -929,19 +1009,31 @@ class QuestDashboard:
             _play_beep("match")
         self._pending_from_recent = False
 
+    def _apply_complete_button_style(self, done: bool) -> None:
+        t = self._theme
+        if done:
+            self._complete_btn.configure(text="✓ COMPLETED", bg=t["success"], fg=t["card"],
+                                          activebackground=t["success"], activeforeground=t["card"])
+        else:
+            self._complete_btn.configure(text="MARK COMPLETE", bg=t["button_bg"], fg=t["fg_dim"],
+                                          activebackground=t["button_hover"], activeforeground=t["fg"])
+
+    def _toggle_quest_complete(self) -> None:
+        # Self-reported only -- the app has no way to know what you've
+        # actually done in the game.
+        if not self._current_view or not self._current_view.quest_id:
+            return
+        quest_id = self._current_view.quest_id
+        done = not progress.is_quest_completed(quest_id)
+        progress.set_quest_completed(quest_id, done)
+        self._apply_complete_button_style(done)
+        if self.on_quest_completed_changed:
+            self.on_quest_completed_changed()
+
     def _bind_thumb_hover(self, lbl: tk.Label) -> None:
         lbl.configure(highlightthickness=2, highlightbackground=self._theme["card"])
         lbl.bind("<Enter>", lambda _e: lbl.configure(highlightbackground=self._theme["accent"]))
         lbl.bind("<Leave>", lambda _e: lbl.configure(highlightbackground=self._theme["card"]))
-
-    def _map_row_widget(self) -> tk.Frame:
-        # The map card frame, used as the `before=` anchor for the items card
-        # so pack order stays: header, objectives, items, map, actions.
-        for child in self._quest_scroll_frame.winfo_children():
-            if child is not self._items_row and hasattr(child, "_strip") \
-                    and child._accent_key == "accent" and child.winfo_children()[1] is self._map_name_label.master:
-                return child
-        return self._items_row
 
     # -- interactions ----------------------------------------------------
 
@@ -1022,15 +1114,16 @@ class QuestDashboard:
         if event.widget is not self.root:
             return
         wrap_width = max(event.width - _SIDEBAR_WIDTH - 100, 200)
-        for lbl in (self._idle_hint, self._nr_label, self._quest_title, self._items_label):
+        for lbl in (self._idle_hint, self._nr_label, self._quest_title, self._items_label,
+                    self._unlocks_label):
             lbl.configure(wraplength=wrap_width)
         for _row_f, _tag, desc in self._objective_rows:
-            desc.configure(wraplength=max(wrap_width - 80, 160))
+            desc.configure(wraplength=max(wrap_width - 100, 160))
 
     # -- dialogs ---------------------------------------------------
 
     def open_settings(self) -> None:
-        SettingsDialog(self)
+        SettingsPanel(self)
 
 
 class ImagePreview:
@@ -1288,26 +1381,56 @@ class ColorPicker(_ScreenOverlayBase):
             self.on_cancelled()
 
 
-class SettingsDialog(tk.Toplevel):
-    """Modal settings editor. Applies + persists to settings.json on Save."""
+class SettingsPanel:
+    """In-window settings editor. Applies + persists to settings.json on Save.
+
+    Not a separate OS window -- a backdrop + card placed on top of the
+    dashboard's own content via .place(), same approach as ImagePreview,
+    so it visually stays "inside" the app. The form area scrolls
+    independently so the panel always fits regardless of the dashboard's
+    current window size.
+    """
 
     def __init__(self, dashboard: QuestDashboard):
-        super().__init__(dashboard.root)
         self.dashboard = dashboard
-        self.title("Settings")
-        self.resizable(False, False)
-        self.transient(dashboard.root)
-        self.grab_set()
-
+        root = dashboard.root
         t = theme_module.get_theme(config.settings.theme)
         self.t = t
-        self.configure(bg=t["bg"])
 
-        form = tk.Frame(self, bg=t["bg"], padx=24, pady=20)
-        form.pack(fill="both", expand=True)
+        self.backdrop = tk.Frame(root, bg="black")
+        self.backdrop.place(x=0, y=0, relwidth=1, relheight=1)
+        self.backdrop.lift()
 
-        tk.Label(form, text="SETTINGS", font=("Segoe UI", 13, "bold"),
-                 bg=t["bg"], fg=t["accent"]).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
+        self.card = tk.Frame(self.backdrop, bg=t["bg"], highlightthickness=2,
+                              highlightbackground=t["accent"])
+        self.card.place(relx=0.5, rely=0.5, anchor="center", width=480, relheight=0.85)
+
+        header = tk.Frame(self.card, bg=t["bg"])
+        header.pack(fill="x", padx=24, pady=(20, 0))
+        tk.Label(header, text="SETTINGS", font=("Segoe UI", 13, "bold"),
+                 bg=t["bg"], fg=t["accent"]).pack(side="left")
+        close_btn = tk.Button(header, text="✕", command=self.close, relief="flat", bd=0,
+                               cursor="hand2", bg=t["bg"], fg=t["fg_dim"], font=("Segoe UI", 11, "bold"))
+        close_btn.pack(side="right")
+        close_btn.bind("<Enter>", lambda _e: close_btn.configure(fg=t["error"]))
+        close_btn.bind("<Leave>", lambda _e: close_btn.configure(fg=t["fg_dim"]))
+
+        body_wrap = tk.Frame(self.card, bg=t["bg"])
+        body_wrap.pack(fill="both", expand=True, padx=(24, 8), pady=12)
+        canvas = tk.Canvas(body_wrap, bg=t["bg"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(body_wrap, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        form = tk.Frame(canvas, bg=t["bg"], padx=0, pady=0)
+        window_id = canvas.create_window((0, 0), window=form, anchor="nw")
+        form.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(window_id, width=e.width))
+        canvas.bind(
+            "<MouseWheel>",
+            lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"),
+        )
 
         s = config.settings
         self._pending_region = dict(s.capture_region) if s.capture_region else None
@@ -1334,7 +1457,7 @@ class SettingsDialog(tk.Toplevel):
         elif monitor_labels:
             self._monitor_var.set(monitor_labels[0])
 
-        row = 1
+        row = 0
 
         def add_row(label: str, widget: tk.Widget) -> None:
             nonlocal row
@@ -1429,16 +1552,29 @@ class SettingsDialog(tk.Toplevel):
         add_row("Capture/error sound", tk.Checkbutton(form, variable=self._sound_enabled, bg=t["bg"],
                                                         activebackground=t["bg"]))
 
-        button_row = tk.Frame(form, bg=t["bg"])
-        button_row.grid(row=row, column=0, columnspan=2, sticky="e", pady=(16, 0))
-        tk.Button(button_row, text="CANCEL", relief="flat", bd=0, cursor="hand2",
+        reset_frame = tk.Frame(form, bg=t["bg"])
+        tk.Label(
+            reset_frame,
+            text="Clears self-reported quest completions and recent-quest "
+            "history. Use at the start of a new wipe.",
+            bg=t["bg"], fg=t["muted"], font=("Segoe UI", 9), anchor="w",
+            wraplength=220, justify="left",
+        ).pack(side="left", fill="x", expand=True)
+        tk.Button(reset_frame, text="RESET...", relief="flat", bd=0, cursor="hand2",
+                  bg=t["button_bg"], fg=t["error"], font=("Segoe UI", 8, "bold"),
+                  padx=8, pady=4, command=self._confirm_reset_progress).pack(
+            side="left", padx=(8, 0)
+        )
+        add_row("Progress (new wipe)", reset_frame)
+
+        footer = tk.Frame(self.card, bg=t["bg"])
+        footer.pack(fill="x", padx=24, pady=(0, 18))
+        tk.Button(footer, text="CANCEL", relief="flat", bd=0, cursor="hand2",
                   bg=t["button_bg"], fg=t["fg_dim"], font=("Segoe UI", 9, "bold"),
-                  padx=14, pady=6, command=self.destroy).pack(side="right", padx=(8, 0))
-        tk.Button(button_row, text="SAVE", relief="flat", bd=0, cursor="hand2",
+                  padx=14, pady=6, command=self.close).pack(side="right", padx=(8, 0))
+        tk.Button(footer, text="SAVE", relief="flat", bd=0, cursor="hand2",
                   bg=t["accent"], fg=t["card"], font=("Segoe UI", 9, "bold"),
                   padx=14, pady=6, command=self._save).pack(side="right")
-
-        _fade_in(self)
 
     def _update_size_readout(self, *_args) -> None:
         self._size_readout.configure(text=f"{self._size_fraction.get():.0%}")
@@ -1453,21 +1589,16 @@ class SettingsDialog(tk.Toplevel):
         return f"{r['width']}x{r['height']} at ({r['left']}, {r['top']})"
 
     def _select_region(self) -> None:
-        # This dialog is modal (grab_set() in __init__) -- withdrawing it
-        # without releasing that grab first leaves it "invisible but still
-        # exclusively owning all input app-wide", which is why the selector
-        # opened but couldn't be clicked or closed at all: every event was
-        # still being routed to this now-hidden window instead.
-        self.grab_release()
-        self.withdraw()
+        # RegionSelector needs the real screen visible, so hide the whole
+        # dashboard window (this panel is just a Frame inside it -- hiding
+        # the root hides us too, no separate step needed, and there's no
+        # modal grab to worry about since this was never a Toplevel).
         self.dashboard.root.withdraw()
 
         def restore() -> None:
             self.dashboard.root.deiconify()
-            self.deiconify()
-            self.grab_set()
-            self.lift()
-            self.focus_force()
+            self.dashboard.root.lift()
+            self.dashboard.root.focus_force()
 
         def done(region: dict) -> None:
             self._pending_region = region
@@ -1477,10 +1608,10 @@ class SettingsDialog(tk.Toplevel):
         def cancelled() -> None:
             restore()
 
-        # give the window manager a beat to actually hide these windows
+        # give the window manager a beat to actually hide the dashboard
         # before covering the screen, so the game (or whatever's behind us)
         # is visible in the selector.
-        self.after(200, lambda: RegionSelector(self.dashboard.root, done, cancelled))
+        self.dashboard.root.after(200, lambda: RegionSelector(self.dashboard.root, done, cancelled))
 
     def _clear_region(self) -> None:
         self._pending_region = None
@@ -1493,19 +1624,12 @@ class SettingsDialog(tk.Toplevel):
         return f"Calibrated: RGB({c[0]}, {c[1]}, {c[2]})"
 
     def _calibrate_highlight_color(self) -> None:
-        # See the matching comment in _select_region -- releasing the modal
-        # grab before hiding this dialog is what actually fixes the picker
-        # being unresponsive/unclosable.
-        self.grab_release()
-        self.withdraw()
         self.dashboard.root.withdraw()
 
         def restore() -> None:
             self.dashboard.root.deiconify()
-            self.deiconify()
-            self.grab_set()
-            self.lift()
-            self.focus_force()
+            self.dashboard.root.lift()
+            self.dashboard.root.focus_force()
 
         def done(color: tuple[int, int, int]) -> None:
             self._pending_highlight_color = list(color)
@@ -1515,11 +1639,24 @@ class SettingsDialog(tk.Toplevel):
         def cancelled() -> None:
             restore()
 
-        self.after(200, lambda: ColorPicker(self.dashboard.root, done, cancelled))
+        self.dashboard.root.after(200, lambda: ColorPicker(self.dashboard.root, done, cancelled))
 
     def _reset_highlight_color(self) -> None:
         self._pending_highlight_color = None
         self._color_label.configure(text=self._highlight_color_summary())
+
+    def _confirm_reset_progress(self) -> None:
+        if messagebox.askyesno(
+            "Reset progress",
+            "Clear completed-quests and recent-quest history?\n\n"
+            "This can't be undone.",
+            parent=self.card,
+        ):
+            self.dashboard.reset_progress()
+
+    def close(self) -> None:
+        if self.backdrop.winfo_exists():
+            self.backdrop.destroy()
 
     def _save(self) -> None:
         s = config.settings
@@ -1555,4 +1692,4 @@ class SettingsDialog(tk.Toplevel):
         if hotkeys_changed and self.dashboard.on_hotkeys_changed:
             self.dashboard.on_hotkeys_changed()
 
-        self.destroy()
+        self.close()

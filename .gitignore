@@ -1,7 +1,8 @@
 __pycache__/
 *.pyc
-tarkov_helper/cache/*.json
-tarkov_helper/cache/wiki_thumbs/
+cache/*.json
+cache/wiki_thumbs/
+cache/sounds/
 settings.json
 build/
 dist/

@@ -57,9 +57,21 @@ def _get(path: str, timeout: int = 30) -> dict[str, Any]:
     return resp.json()
 
 
+# Keys whose values are IDs/references, never translatable display text.
+# Excluding them from localization matters because a raw ID string can
+# coincidentally *be* the translation key for some other field -- verified
+# case: an objective's own "id" is literally used as the translation key
+# for its "description", so a blanket string replace was silently
+# overwriting every objective's id with its description text.
+_ID_KEYS = frozenset({"id", "trader", "map", "task", "items", "questItem", "markerItem"})
+
+
 def _localize(obj: Any, translations: dict[str, str]) -> Any:
     if isinstance(obj, dict):
-        return {k: _localize(v, translations) for k, v in obj.items()}
+        return {
+            k: (v if k in _ID_KEYS else _localize(v, translations))
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [_localize(v, translations) for v in obj]
     if isinstance(obj, str):
@@ -94,7 +106,15 @@ def _fetch_traders_lookup() -> dict[str, dict[str, Any]]:
 
 
 def _fetch_items_lookup() -> dict[str, dict[str, Any]]:
-    items = (_fetch_localized("items") or {}).get("items", {})
+    # Localizing the unwrapped catalog (not the raw {"items": {...}} envelope
+    # via _fetch_localized) matters here specifically: the envelope's own
+    # wrapper key is spelled "items", identical to the ID-reference key
+    # _ID_KEYS excludes for objective item lists, so localizing the envelope
+    # as-is would skip the whole catalog and leave every item's name/
+    # shortName as its raw, untranslated "<id> Name" placeholder string.
+    raw = _get("items")
+    translations = _get("items_en").get("data", {})
+    items = _localize((raw.get("data") or {}).get("items", {}), translations)
     return {
         iid: {"id": iid, "name": it.get("name"), "shortName": it.get("shortName")}
         for iid, it in items.items()
@@ -234,11 +254,8 @@ def find_best_match(
 def summarize_objectives(task: dict[str, Any], max_items: int = 6) -> list[tuple[str, str]]:
     """Build (type, description) pairs for the task's objectives.
 
-    v1 has no visibility into which objectives the player has already
-    completed (that would require reading game state, which this tool
-    deliberately never does) -- so this lists the task's objectives in
-    order, capped at max_items. `type` is the API's raw objective type
-    string (e.g. "giveItem", "shoot", "extract") for tagging in the UI.
+    `type` is the API's raw objective type string (e.g. "giveItem", "shoot",
+    "extract") used for tagging in the UI.
     """
     lines = []
     for obj in task.get("objectives", [])[:max_items]:
@@ -246,6 +263,23 @@ def summarize_objectives(task: dict[str, Any], max_items: int = 6) -> list[tuple
         if desc:
             lines.append((obj.get("type") or "", desc))
     return lines
+
+
+def find_unlocks(task: dict[str, Any], all_tasks: list[dict[str, Any]]) -> list[str]:
+    """Names of tasks that list `task` as a requirement -- i.e. what
+    turning this one in opens up next.
+    """
+    task_id = task.get("id")
+    if not task_id:
+        return []
+    names = []
+    for other in all_tasks:
+        if other.get("id") == task_id:
+            continue
+        reqs = other.get("taskRequirements") or []
+        if any(r.get("task") == task_id for r in reqs):
+            names.append(other.get("name") or "")
+    return [n for n in names if n]
 
 
 def summarize_required_items(task: dict[str, Any]) -> list[str]:

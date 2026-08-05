@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 # --- App-relative paths (not user settings) ---------------------------------
@@ -22,9 +22,17 @@ else:
 
 SETTINGS_FILE = _APP_DIR / "settings.json"
 
-CACHE_DIR = Path(__file__).resolve().parent / "cache"
+# Must live next to the exe (_APP_DIR), not next to this source file: in the
+# packaged onefile build, __file__ resolves inside PyInstaller's per-launch
+# temp extraction dir (_MEIPASS), which is wiped on exit -- anything cached
+# there (quest data, progress.json, recent quests) would silently reset on
+# every restart instead of actually persisting.
+CACHE_DIR = _APP_DIR / "cache"
 QUEST_CACHE_TTL_SECONDS = 24 * 60 * 60  # 24 hours
 WIKI_IMAGE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60  # wiki content changes rarely
+
+# Bundled read-only assets ship inside the frozen bundle itself, so this one
+# intentionally still resolves relative to __file__ (_MEIPASS when frozen).
 MAP_IMAGE_DIR = Path(__file__).resolve().parent / "assets" / "maps"
 
 RECENT_HISTORY_SIZE = 8
@@ -38,9 +46,12 @@ class Settings:
 
     # Screenshot capture, in priority order: capture_region (exact pixel
     # box) > capture_monitor_index (one whole monitor) > None (the full
-    # virtual desktop, every monitor combined).
+    # virtual desktop, every monitor combined). Defaults to monitor 2 --
+    # see `--list-monitors` to check what that is on your own setup before
+    # relying on it; monitor enumeration order isn't guaranteed the same
+    # across machines.
     capture_region: dict | None = None
-    capture_monitor_index: int | None = None
+    capture_monitor_index: int | None = 2
 
     # OCR: "windows" (default, built into Windows 10/11, nothing to install)
     # or "tesseract" (requires a separate Tesseract install; see README).
@@ -52,16 +63,18 @@ class Settings:
 
     # Highlight-row detection: the real [r, g, b] of the game's selected-
     # quest row tint, measured via Settings > Calibrate Highlight Color.
-    # None until calibrated, in which case highlight.py falls back to a
-    # generic guessed color range.
-    highlight_color: list[int] | None = None
+    # This default was measured on a real EFT client (a fairly desaturated
+    # tan/gray, not the vivid olive one might expect) -- recalibrate via
+    # Settings if detection doesn't trigger on your own setup, since this
+    # can shift with in-game brightness/gamma and monitor color profiles.
+    highlight_color: list[int] | None = field(default_factory=lambda: [137, 135, 124])
 
     # Dashboard placement/appearance
     dashboard_monitor_index: int = 2
     dashboard_fallback_monitor_index: int = 1
     dashboard_size_fraction: float = 0.9
     theme: str = "dark"
-    always_on_top: bool = True
+    always_on_top: bool = False
     sound_enabled: bool = True
 
     @classmethod

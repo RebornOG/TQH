@@ -42,6 +42,16 @@ so the packaged `.exe` needs nothing installed to work out of the box.
   network round-trip).
 - **Tagged objectives** -- each objective is labeled by type (HANDOVER,
   ELIMINATE, EXTRACT, ...), color-coded for quick scanning.
+- **Mark Complete button** -- a manual toggle on each quest to track your own
+  progress; the button and the Kappa/Lightkeeper sidebar counters below both
+  reflect it, and the state persists across restarts. This is entirely
+  self-reported -- the tool never reads game state, so "complete" means
+  "you clicked the button," not anything detected in-game (see `progress.py`).
+- **"Unlocks next" card** -- shows which quest(s) turning in the current one
+  will make available, pulled from tarkov.dev's task requirement graph.
+- **Kappa/Lightkeeper progress tracker** -- a sidebar counter showing how
+  many Kappa- and Lightkeeper-required quests you've marked complete so far
+  out of the total, driven entirely by the Mark Complete button above.
 - **Quest badges** -- trader, minimum level, Kappa/Lightkeeper requirement,
   shown right under the title.
 - **Items needed** section, pulled from the API's structured objective data.
@@ -68,6 +78,10 @@ so the packaged `.exe` needs nothing installed to work out of the box.
 - **In-app Settings dialog** (gear icon) -- hotkeys, monitor, window size,
   match confidence, theme, always-on-top, and sound, all applied live and
   saved to `settings.json` next to the app. No code edits or rebuilds needed.
+- **Reset progress** (Settings > Progress) -- one button (with a confirm
+  step) to clear marked-complete quests and Recent Quests history all at
+  once, for starting a fresh wipe. There's no automatic wipe detection --
+  the app has no way to know one happened.
 - Subtle motion throughout (dialog fade-ins, button hover states, a status
   pulse while capturing) -- kept light on purpose, not flashy.
 
@@ -94,6 +108,7 @@ tarkov_helper/
   tarkov_api.py    # tarkov.dev JSON REST API client + quest fuzzy matching
   wiki.py          # best-effort location/guide images from the EFT wiki
   tray.py          # system tray icon (status, menu, notifications)
+  progress.py      # self-reported quest-completion tracking, local only
   overlay.py       # dashboard window + Settings dialog rendering
   theme.py         # Tarkov-derived color palettes + objective-type tags
   config.py        # Settings dataclass, load/save to settings.json
@@ -366,9 +381,12 @@ above) -- that tends to matter more than which OCR engine you use.
 
 ## Known v1 limitations
 
-- Objective lists show *all* of a matched quest's objectives, not just the
-  ones you haven't completed yet -- the tool has no way to know your quest
-  progress without reading game state, which it deliberately never does.
+- Objective lists always show *all* of a matched quest's objectives -- the
+  tool has no way to know which ones you've actually done without reading
+  game state, which it deliberately never does. Quest-level completion
+  (Mark Complete button, Kappa/Lightkeeper counters) is entirely
+  self-reported and persisted locally; it reflects what you've clicked, not
+  anything detected in-game.
 - Wiki guide images are heuristically filtered, not structured data -- a
   quest with no location objective may show none, and rarely an unrelated
   image can slip through (see "Map images" above).
