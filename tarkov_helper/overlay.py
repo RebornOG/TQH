@@ -775,6 +775,7 @@ class QuestDashboard:
 
         for row_f, tag, desc in self._objective_rows:
             row_f.configure(bg=t["card"])
+            desc.configure(bg=t["card"], fg=t["fg_dim"])
 
         self._map_name_label.configure(bg=t["card"], fg=t["muted"])
         self._map_label.configure(bg=t["card"])
@@ -938,12 +939,12 @@ class QuestDashboard:
         ):
             label, color_key = theme_module.get_objective_tag(obj_type)
             tag.configure(text=label, bg=t[color_key], fg=t["card"] if color_key != "muted" else t["fg"])
-            desc.configure(text=description)
+            desc.configure(text=description, bg=t["card"], fg=t["fg_dim"])
             row_f.pack(fill="x", anchor="w")
         if not view.objectives:
             row_f, tag, desc = self._objective_rows[0]
             tag.configure(text="", bg=t["card"])
-            desc.configure(text="(No objective text available)")
+            desc.configure(text="(No objective text available)", bg=t["card"], fg=t["fg_dim"])
             row_f.pack(fill="x", anchor="w")
 
         if view.required_items:

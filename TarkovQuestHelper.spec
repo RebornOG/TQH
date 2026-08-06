@@ -23,6 +23,7 @@ exe = EXE(
     a.datas,
     [],
     name='TarkovQuestHelper',
+    icon='tarkov_helper/assets/app_icon.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
